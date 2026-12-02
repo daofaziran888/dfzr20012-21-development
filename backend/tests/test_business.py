@@ -16,6 +16,27 @@ pytestmark = pytest.mark.usefixtures("clean_db")
 # ============================================================
 # 测试 1：合同→扫描→风险识别→建议生成 完整链路
 # ============================================================
+def _risk_certificate(risk_name: str) -> dict:
+    """为测试风险类别登记一张已确认的内部引用审定单并返回凭据。"""
+    from app.store import store
+
+    with store.edit("usage_certificate"):
+        rows = store.rows("usage_certificate")
+        row_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+        rows.append({
+            "id": row_id, "status": "已确认", "pending": False, "abnormal": False,
+            "用途": "内部引用", "案例编号": "C1", "案例名称": "某设备交付验收纠纷案",
+            "适用风险类别": risk_name, "可识别范围": "内部", "外发许可": "无",
+            "申请编号": "APP-TEST", "关联风险记录": "", "关联修正建议": "",
+            "登记编号": f"UC-T{row_id:03d}", "负责人": "张法务",
+            "生效版本": "v1", "备注说明": "测试用审定单",
+        })
+    return {
+        "登记编号": f"UC-T{row_id:03d}", "案例编号": "C1", "用途": "内部引用",
+        "适用风险类别": risk_name, "可识别范围": "内部",
+    }
+
+
 def test_full_review_pipeline():
     from app.services.contract import ContractService
     from app.services.clause_scanner import ClauseScannerService
@@ -58,7 +79,8 @@ def test_full_review_pipeline():
 
     if all_risks:
         first = all_risks[0]
-        updated2, msg2 = risk_svc.run_action(first["id"], "登记风险")
+        updated2, msg2 = risk_svc.run_action(
+            first["id"], "登记风险", _risk_certificate(first["风险类型"]))
         assert updated2 is not None, f"风险确认失败: {msg2}"
         repl_rows = store.rows("replacement")
         linked = [r for r in repl_rows if r.get("_risk_id") == first["id"]]
@@ -161,14 +183,16 @@ def test_approval_triggers_stamp():
     risks = risk_svc.query_by_contract("审批签章测试合同")
     assert len(risks) > 0, f"扫描应产生风险记录, 实际: {len(risks)}"
 
-    risk_svc.run_action(risks[0]["id"], "登记风险")
+    risk_svc.run_action(
+        risks[0]["id"], "登记风险", _risk_certificate(risks[0]["风险类型"]))
 
     repl_rows = store.rows("replacement")
     linked_repl = [r for r in repl_rows if r.get("_risk_id") == risks[0]["id"]]
     assert len(linked_repl) > 0, "应有修正建议"
 
     repl_svc = ReplacementService()
-    repl_svc.run_action(linked_repl[0]["id"], "采纳建议")
+    repl_svc.run_action(
+        linked_repl[0]["id"], "采纳建议", _risk_certificate("违约金过高"))
 
     approval_rows = store.rows("approval")
     linked_apvr = [a for a in approval_rows if a.get("_replacement_id") == linked_repl[0]["id"]]
@@ -295,3 +319,196 @@ def test_high_risk_contract_assessment():
     assert r["overall_risk"] == "高风险", f"应为高风险, 实际: {r['overall_risk']}"
     assert r["high_count"] >= 3
     assert r["risk_score"] >= 9
+
+# ============================================================
+# 测试 17-23：用途审定单与案例引文用途核验
+# ============================================================
+def _uc(**overrides):
+    from app.store import store
+
+    with store.edit("usage_certificate"):
+        rows = store.rows("usage_certificate")
+        row_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+        row = {
+            "id": row_id, "status": "已确认", "pending": False, "abnormal": False,
+            "用途": "内部引用", "案例编号": "C1", "案例名称": "某设备交付验收纠纷案",
+            "适用风险类别": "交付条款", "可识别范围": "内部", "外发许可": "",
+            "申请编号": "APP-2026-091", "关联风险记录": "", "关联修正建议": "",
+            "登记编号": f"UC-T{row_id:03d}", "负责人": "张法务",
+            "生效版本": "v1", "备注说明": "",
+        }
+        row.update(overrides)
+        rows.append(row)
+    return {
+        "登记编号": row["登记编号"], "案例编号": row["案例编号"],
+        "用途": row["用途"], "适用风险类别": row["适用风险类别"],
+        "可识别范围": row["可识别范围"],
+    }
+
+
+def test_case_can_only_support_its_approved_risk_category():
+    """同一裁判里提到的保密争议不能借用只核准交付的审定单。"""
+    from app.services.usage_certificate import UsageCertificateService
+
+    cert = _uc()  # 仅覆盖交付条款
+    svc = UsageCertificateService()
+    ok, reason = svc.verify_citation(cert, "交付条款", require_public=False)
+    assert ok is not None, reason
+    rejected, reason = svc.verify_citation(cert, "保密条款", require_public=False)
+    assert rejected is None
+    assert "交付条款" in reason and "保密条款" in reason
+
+
+def test_internal_and_external_are_checked_separately():
+    """只核准内部引用的审定单不能直接用于对外解释。"""
+    from app.services.usage_certificate import UsageCertificateService
+
+    cert = _uc()  # 内部引用 / 可识别范围内部
+    svc = UsageCertificateService()
+    assert svc.verify_citation(cert, "交付条款", require_public=False)[0] is not None
+    rejected, reason = svc.verify_citation(cert, "交付条款", require_public=True)
+    assert rejected is None and "对外解释" in reason
+
+
+def test_external_requires_public_scope_and_blocks_c7():
+    """对外解释必须持有对外审定和公开范围；C7 一律不得外发。"""
+    from app.services.usage_certificate import UsageCertificateService
+
+    svc = UsageCertificateService()
+    internal_scope = _uc(用途="对外解释", 可识别范围="内部", 登记编号="UC-T900")
+    assert svc.verify_citation(internal_scope, "交付条款", require_public=True)[0] is None
+
+    c7 = _uc(案例编号="C7", 用途="对外解释", 可识别范围="公开", 适用风险类别="保密条款")
+    rejected, reason = svc.verify_citation(c7, "保密条款", require_public=True)
+    assert rejected is None and "C7" in reason
+    # C7 的内部引用审定仍可内部使用，只是不得外发
+    c7_internal = _uc(案例编号="C7", 用途="内部引用", 可识别范围="内部",
+                      适用风险类别="保密条款")
+    assert svc.verify_citation(c7_internal, "保密条款", require_public=False)[0] is not None
+
+
+def test_external_payload_omits_body_case_number_and_identifier():
+    """未授权的正文、案号和可识别摘要不得随外发结果出现。"""
+    from app.services.internal_explanation import InternalExplanationService
+
+    internal_cert = _uc()
+    explanation, missing = InternalExplanationService().create_entry({
+        "说明用途": "内部说明", "论点风险类别": "交付条款", "负责人": "张法务",
+        "申请编号": "APP-2026-091",
+        "引用案例": [{"风险类别": "交付条款", "案例编号": "C1", "审定单": internal_cert}],
+    })
+    assert explanation is not None, missing
+    assert InternalExplanationService().run_action(explanation["id"], "签出说明")[0] is not None
+    external, message = InternalExplanationService().split_to_external(explanation["id"], None)
+    assert external is None and "对外解释" in message
+
+    public_cert = _uc(案例编号="C2", 用途="对外解释", 可识别范围="公开")
+    external, message = InternalExplanationService().split_to_external(
+        explanation["id"],
+        [{"风险类别": "交付条款", "案例编号": "C2", "审定单": public_cert}],
+    )
+    assert external is not None, message
+    assert external["案例正文"] == "" and external["可识别摘要"] == ""
+    payload = external["外发可引用摘要"][0]
+    assert payload["案例名称"] == "某公开招标设备交付案"
+    assert "案号" not in payload and "案例正文" not in payload
+
+
+def test_split_registers_under_original_application_and_keeps_citation():
+    """切成对外解释后按原申请当场登记，并保留实际使用的引文。"""
+    from app.services.internal_explanation import InternalExplanationService
+
+    public_cert = _uc(案例编号="C2", 用途="对外解释", 可识别范围="公开")
+    internal_cert = _uc(案例编号="C2", 用途="内部引用", 可识别范围="内部")
+    created, _ = InternalExplanationService().create_entry({
+        "说明用途": "内部说明", "论点风险类别": "交付条款", "负责人": "张法务",
+        "申请编号": "APP-2026-091",
+        "引用案例": [{"风险类别": "交付条款", "案例编号": "C2", "审定单": internal_cert}],
+    })
+    assert InternalExplanationService().run_action(created["id"], "签出说明")[0] is not None
+    external, message = InternalExplanationService().split_to_external(
+        created["id"],
+        [{"风险类别": "交付条款", "案例编号": "C2", "审定单": public_cert}],
+    )
+    assert external is not None, message
+    assert external["申请编号"] == "APP-2026-091"
+    assert external["可签出"] is True
+    assert external["实际使用引文"][0]["案例编号"] == "C2"
+    assert external["实际使用引文"][0]["审定单"]["登记编号"] == public_cert["登记编号"]
+    assert external["关联内审说明"] == created["登记编号"]
+
+
+def test_sent_explanation_review_uses_original_certificate():
+    """既有已发送说明保留当时审定凭据；尚未发送的说明不适用复核。"""
+    from app.services.internal_explanation import InternalExplanationService
+
+    record, message = InternalExplanationService().review_sent_explanation(1)
+    assert record is not None, message
+    assert record["申请编号"] == "APP-2026-091"
+    assert record["核准审定单"] == ["UC-0002"]
+
+    created, _ = InternalExplanationService().create_entry({
+        "说明用途": "内部说明", "论点风险类别": "交付条款", "负责人": "张法务",
+        "申请编号": "APP-2026-092",
+        "引用案例": [{"风险类别": "交付条款", "案例编号": "C1",
+                      "审定单": _uc()}],
+    })
+    assert InternalExplanationService().review_sent_explanation(created["id"])[0] is None
+
+
+def test_risk_and_replacement_require_certificate():
+    """风险登记和采纳建议分别携带用途审定单。"""
+    from app.services.replacement import ReplacementService
+    from app.services.risk_entry import RiskEntryService
+
+    cert = _uc(适用风险类别="违约金过高")
+    risk_msg = RiskEntryService().run_action(1, "登记风险")[1]
+    assert "审定单" in risk_msg
+    entry, message = RiskEntryService().run_action(1, "登记风险", cert)
+    assert entry is not None, message
+
+    replacement_msg = ReplacementService().run_action(1, "采纳建议")[1]
+    assert "审定单" in replacement_msg
+    entry, message = ReplacementService().run_action(1, "采纳建议", cert)
+    assert entry is not None, message
+
+
+def test_formal_review_request_requires_allowed_explanation_and_party_version():
+    """正式送审须关联实际允许的内审说明和签约方版本；外发不得引用 C7。"""
+    from app.services.service_review_request import ServiceReviewRequestService
+
+    svc = ServiceReviewRequestService()
+    base = {"送审事项": "交付风险解释送审", "送审用途": "对外解释",
+            "负责人": "张法务", "签约方版本": "v2.0", "签约方确认版本": "v2.0"}
+
+    assert svc.run_action(svc.create_entry(base)[0]["id"], "签收")[0] is None
+
+    request, _ = svc.create_entry({**base, "内审说明编号": "EXPL-0001"})
+    entry, message = svc.run_action(request["id"], "签收")
+    assert entry is not None, message
+    assert entry["_送审凭据"]["签约方版本"] == "v2.0"
+    assert entry["_送审凭据"]["内审说明"] == "EXPL-0001"
+
+    mismatch, _ = svc.create_entry({**base, "内审说明编号": "EXPL-0001",
+                                    "签约方确认版本": "v1.9"})
+    assert svc.run_action(mismatch["id"], "签收")[0] is None
+
+    blocked, _ = svc.create_entry({**base, "内审说明编号": "EXPL-0001",
+                                   "送审用途": "对外解释"})
+    # 把送审请求指向一条只引 C7 的说明（外部送审应被拒绝）
+    with_c7 = _uc(案例编号="C7", 用途="对外解释", 可识别范围="公开",
+                  适用风险类别="保密条款")
+    from app.services.internal_explanation import InternalExplanationService
+    from app.store import store
+    splitted, _ = InternalExplanationService().split_to_external(
+        1, [{"风险类别": "保密条款", "案例编号": "C7", "审定单": with_c7}])
+    assert splitted is None
+
+
+def test_knowledge_export_never_includes_case_body():
+    """案例正文与可识别摘要不进入列表和导出字段。"""
+    from app.services.knowledge import KnowledgeService
+
+    svc = KnowledgeService()
+    assert "案例正文" not in svc.export_fields()
+    assert "可识别摘要" not in svc.export_fields()

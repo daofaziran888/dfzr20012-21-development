@@ -77,10 +77,46 @@
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
+        <label v-if="meta.key === 'internal_explanation'" class="create-field">
+          <span>引用案例（JSON：案例编号、风险类别、审定单）</span>
+          <input v-model="citationsText" data-testid="create-引用案例" />
+        </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
             {{ creating ? '提交中…' : '确认登记' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="certificateTarget" class="modal-backdrop" data-testid="certificate-modal">
+      <form class="modal" @submit.prevent="submitCertificate">
+        <h3>携带用途审定单</h3>
+        <label class="create-field">
+          <span>审定单编号</span>
+          <input v-model="certificateValues['登记编号']" data-testid="certificate-登记编号" />
+        </label>
+        <label class="create-field">
+          <span>案例编号</span>
+          <input v-model="certificateValues['案例编号']" data-testid="certificate-案例编号" />
+        </label>
+        <label class="create-field">
+          <span>用途</span>
+          <input v-model="certificateValues['用途']" data-testid="certificate-用途" />
+        </label>
+        <label class="create-field">
+          <span>适用风险类别</span>
+          <input v-model="certificateValues['适用风险类别']" data-testid="certificate-适用风险类别" />
+        </label>
+        <label class="create-field">
+          <span>可识别范围</span>
+          <input v-model="certificateValues['可识别范围']" data-testid="certificate-可识别范围" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="certificateTarget = null">取消</button>
+          <button class="btn primary" data-testid="certificate-submit" type="submit">
+            携带审定单执行
           </button>
         </div>
       </form>
@@ -115,6 +151,9 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const citationsText = ref('')
+const certificateTarget = ref<{ action: string; row: EntryRow } | null>(null)
+const certificateValues = ref<Record<string, string>>({})
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -146,6 +185,7 @@ async function exportRows() {
 
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  citationsText.value = ''
   errorMessage.value = ''
   showCreate.value = true
 }
@@ -154,9 +194,14 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    const result = await createEntry(meta.key, createValues.value)
+    const values: Record<string, string> = { ...createValues.value }
+    if (meta.key === 'internal_explanation' && citationsText.value.trim()) {
+      values['引用案例'] = citationsText.value.trim()
+    }
+    const result = await createEntry(meta.key, values)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
+    citationsText.value = ''
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
@@ -165,7 +210,33 @@ async function submitCreate() {
   }
 }
 
+async function submitCertificate() {
+  const target = certificateTarget.value
+  if (!target) return
+  errorMessage.value = ''
+  try {
+    const result = await applyAction(
+      meta.key,
+      Number(target.row.id),
+      target.action,
+      { ...certificateValues.value },
+    )
+    if (!result.ok) throw new Error(result.message)
+    certificateTarget.value = null
+    certificateValues.value = {}
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
 async function runAction(action: string, row: EntryRow) {
+  if (meta.certificateActions?.includes(action)) {
+    certificateTarget.value = { action, row }
+    certificateValues.value = {}
+    errorMessage.value = ''
+    return
+  }
   errorMessage.value = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)

@@ -11,6 +11,8 @@ class BaseModuleService:
     ENTITY = ""
     LIST_FIELDS: list[str] = []
     REQUIRED_FIELDS: list[str] = []
+    # 不在列表/导出中公开、但随登记写入的内部字段（如案例正文、可识别摘要）。
+    EXTRA_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
@@ -44,6 +46,31 @@ class BaseModuleService:
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
 
+    def export_fields(self) -> list[str]:
+        """返回导出列；默认等于 LIST_FIELDS。"""
+        return list(self.LIST_FIELDS)
+
+    def export_rows(
+        self,
+        *,
+        filters: dict[str, str] | None = None,
+        keyword: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = list(store.rows(self.MODULE))
+        for field, expected in (filters or {}).items():
+            if field in self.LIST_FIELDS:
+                rows = [
+                    row for row in rows
+                    if expected.casefold() in str(row.get(field, "")).casefold()
+                ]
+        if keyword and self.LIST_FIELDS:
+            field = self.LIST_FIELDS[0]
+            rows = [row for row in rows if keyword.casefold() in str(row.get(field, "")).casefold()]
+        if status:
+            rows = [row for row in rows if row.get("status") == status]
+        return rows
+
     def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
         with store.edit(self.MODULE):
             return self._create_entry(values)
@@ -58,17 +85,23 @@ class BaseModuleService:
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
+        for field in self.EXTRA_FIELDS:
+            entry[field] = values.get(field)
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self, entry_id: int, action: str, certificate: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
         with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+            return self._run_action(entry_id, action, certificate)
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def _run_action(
+        self, entry_id: int, action: str, certificate: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"

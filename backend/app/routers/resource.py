@@ -54,14 +54,14 @@ def export_entries(
         for key, value in request.query_params.items()
         if key in service.LIST_FIELDS and value.strip()
     }
-    items, _ = service.list_entries(
-        filters=filters, keyword=keyword, status=status, page=1, size=1_000_000)
+    fields = service.export_fields()
+    items = service.export_rows(filters=filters, keyword=keyword, status=status)
     output = io.StringIO()
     output.write("\ufeff")
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["id", *service.LIST_FIELDS, "status"])
+    writer.writerow(["id", *fields, "status"])
     for item in items:
-        values = [item.get("id"), *(item.get(field, "") for field in service.LIST_FIELDS),
+        values = [item.get("id"), *(item.get(field, "") for field in fields),
                   item.get("status", "")]
         writer.writerow([
             "'" + str(value) if str(value or "").startswith(("=", "+", "-", "@")) else value
@@ -94,5 +94,6 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(
+        entry_id, payload.action.strip(), payload.certificate)
     return ActionResult(ok=entry is not None, message=message, entry=entry)

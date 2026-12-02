@@ -29,3 +29,5 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 用途审定单：携带案例编号、用途、可识别范围；需要在动作前核验时必填。
+    certificate: dict[str, Any] | None = None

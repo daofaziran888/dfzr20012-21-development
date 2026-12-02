@@ -53,17 +53,69 @@ class RiskEntryService(BaseModuleService):
             "abnormal": sum(1 for row in rows if row.get("abnormal")),
         }
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        """重写以支持在 edit 上下文外执行跨模块操作。"""
+    def run_action(
+        self, entry_id: int, action: str, certificate: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
+        """登记风险和采纳建议分别携带用途审定单；在 edit 上下文外执行跨模块操作。"""
+        if action == "登记风险":
+            verified, reason = self._require_certificate(entry_id, certificate)
+            if verified is None:
+                return None, reason
         with store.edit(self.MODULE):
-            entry, msg = self._run_action(entry_id, action)
+            entry, msg = self._run_action(entry_id, action, certificate)
         # 在 edit 上下文外创建跨模块记录
         if entry and action == "登记风险":
             self._create_replacement_suggestion(entry)
+            self._record_citation(entry, verified)
         return entry, msg
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        return super()._run_action(entry_id, action)
+    def _require_certificate(
+        self, entry_id: int, certificate: dict[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, str]:
+        import app.services.usage_certificate as usage_certificate
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        category = str(entry.get("风险类别") or entry.get("风险类型") or "")
+        verified, reason = usage_certificate.UsageCertificateService().verify_citation(
+            certificate, category, require_public=False)
+        if verified is None:
+            return None, f"登记风险须携带可用的用途审定单：{reason}"
+        return verified, ""
+
+    def _record_citation(
+        self, risk_entry: dict[str, Any], certificate: dict[str, Any]
+    ) -> None:
+        """把登记时实际使用的审定单留作风险记录的引文核验凭据。"""
+        with store.edit("citation_verification"):
+            rows = store.rows("citation_verification")
+            entry_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+            rows.append({
+                "id": entry_id,
+                "风险类别": str(risk_entry.get("风险类别") or risk_entry.get("风险类型") or ""),
+                "案例编号": certificate.get("案例编号", ""),
+                "案例名称": certificate.get("案例名称", ""),
+                "引文用途": "内部引用",
+                "被引案号": certificate.get("案例文本名") or "",
+                "审定单编号": certificate.get("登记编号", ""),
+                "核验结果": "通过",
+                "拒绝原因": "",
+                "登记编号": f"CITE-{entry_id:04d}",
+                "负责人": risk_entry.get("负责人", ""),
+                "生效版本": risk_entry.get("生效版本", ""),
+                "备注说明": f"风险记录 {risk_entry.get('登记编号', '')} 登记时引用",
+                "status": "核验通过",
+                "pending": False,
+                "abnormal": False,
+                "关联风险记录": risk_entry.get("登记编号", ""),
+                "_risk_id": risk_entry.get("id"),
+                "_usage_certificate": certificate,
+            })
+
+    def _run_action(
+        self, entry_id: int, action: str, certificate: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
+        return super()._run_action(entry_id, action, certificate)
 
     def _create_replacement_suggestion(self, risk_entry: dict[str, Any]) -> None:
         """根据风险记录生成修正建议。"""

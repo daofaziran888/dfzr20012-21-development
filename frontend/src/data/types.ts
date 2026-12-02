@@ -19,6 +19,8 @@ export type ModuleMeta = {
   actionTargets: Record<string, string>
   hold?: { action: string; source: string; match_field: string; source_status: string; message: string } | null
   metrics: string[]
+  /** 执行动作前须随请求携带用途审定单的动作。 */
+  certificateActions?: string[]
 }
 
 export type PageResult = {

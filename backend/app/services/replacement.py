@@ -17,16 +17,41 @@ class ReplacementService(BaseModuleService):
     ACTION_RULES = {"采纳建议": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        """采纳建议后自动创建审批节点。"""
+    def run_action(
+        self, entry_id: int, action: str, certificate: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
+        """采纳建议须携带用途审定单；通过后自动创建审批节点。"""
+        if action == "采纳建议":
+            verified, reason = self._require_certificate(entry_id, certificate)
+            if verified is None:
+                return None, reason
         with store.edit(self.MODULE):
-            entry, msg = super()._run_action(entry_id, action)
+            entry, msg = super()._run_action(entry_id, action, certificate)
         # 在 edit 上下文外创建跨模块记录
         if entry and action == "采纳建议":
-            self._create_approval_node(entry)
+            self._create_approval_node(entry, verified)
         return entry, msg
 
-    def _create_approval_node(self, replacement: dict[str, Any]) -> None:
+    def _require_certificate(
+        self, entry_id: int, certificate: dict[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, str]:
+        import app.services.usage_certificate as usage_certificate
+
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        category = str(certificate.get("适用风险类别") if certificate else "")
+        if isinstance(certificate, dict) and isinstance(certificate.get("适用风险类别"), (list, tuple)):
+            category = str((certificate["适用风险类别"] or [""])[0])
+        verified, reason = usage_certificate.UsageCertificateService().verify_citation(
+            certificate, category, require_public=False)
+        if verified is None:
+            return None, f"采纳建议须携带可用的用途审定单：{reason}"
+        return verified, ""
+
+    def _create_approval_node(
+        self, replacement: dict[str, Any], certificate: dict[str, Any] | None = None
+    ) -> None:
         """为采纳的修正建议创建审批节点到审批流程模块。"""
         with store.edit("approval"):
             approval_rows = store.rows("approval")
@@ -48,6 +73,11 @@ class ReplacementService(BaseModuleService):
                 "abnormal": False,
                 "_replacement_id": replacement.get("id"),
                 "_replacement_code": replacement.get("登记编号", ""),
+                "_usage_certificate": {
+                    key: certificate.get(key)
+                    for key in ("登记编号", "案例编号", "用途",
+                                "适用风险类别", "可识别范围")
+                } if certificate else None,
             }
             approval_rows.append(approval_record)
 
